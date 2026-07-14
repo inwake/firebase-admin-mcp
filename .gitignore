@@ -1,0 +1,19 @@
+# Build output
+*.exe
+*.test
+*.out
+
+# Local credentials and environment
+.env
+.env.*
+!.env.example
+*service-account*.json
+*service_account*.json
+credentials*.json
+secrets/
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
