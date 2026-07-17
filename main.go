@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -19,13 +20,15 @@ import (
 	"cloud.google.com/go/firestore"
 	gcs "cloud.google.com/go/storage"
 	firebase "firebase.google.com/go/v4"
+	"golang.org/x/oauth2/google"
 	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
 )
 
-const serverName = "firebase-admin-mcp-go"
-const serverVersion = "0.2.0"
+const serverName = "firebase-admin-mcp"
+const serverVersion = "0.3.0"
 const protocolVersion = "2024-11-05"
+const cloudPlatformScope = "https://www.googleapis.com/auth/cloud-platform"
 
 const maxReadBytes = 5 * 1024 * 1024
 const defaultReadBytes = 256 * 1024
@@ -72,12 +75,15 @@ type serviceAccountInfo struct {
 }
 
 type appState struct {
-	db             *firestore.Client
-	storage        *gcs.Client
-	projectID      string
-	keyPath        string
-	serviceAccount serviceAccountInfo
-	allowWrites    bool
+	db               *firestore.Client
+	storage          *gcs.Client
+	projectID        string
+	keyPath          string
+	credentialMode   string
+	serviceAccount   serviceAccountInfo
+	allowWrites      bool
+	allowLocalWrites bool
+	storageBucket    string
 
 	defaultBucketOnce sync.Once
 	defaultBucket     string
@@ -88,11 +94,22 @@ var (
 	stateOnce sync.Once
 	state     *appState
 	stateErr  error
+	startup   startupConfig
 )
 
 func main() {
 	log.SetOutput(os.Stderr)
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+
+	config, err := parseStartupConfig(os.Args[1:], os.Getenv)
+	if errors.Is(err, flag.ErrHelp) {
+		printStartupUsage(os.Stderr)
+		return
+	}
+	if err != nil {
+		log.Fatalf("invalid startup configuration: %v", err)
+	}
+	startup = config
 
 	scanner := bufio.NewScanner(os.Stdin)
 	buffer := make([]byte, 0, 1024*1024)
@@ -165,28 +182,43 @@ func handle(ctx context.Context, req rpcRequest) (rpcResponse, bool) {
 }
 
 func getState(ctx context.Context) (*appState, error) {
-	stateOnce.Do(func() { state, stateErr = initFirebase(ctx) })
+	stateOnce.Do(func() { state, stateErr = initFirebase(ctx, startup) })
 	return state, stateErr
 }
 
-func initFirebase(ctx context.Context) (*appState, error) {
-	keyPath := firstNonEmpty(os.Getenv("SERVICE_ACCOUNT_KEY_PATH"), os.Getenv("GOOGLE_APPLICATION_CREDENTIALS"))
-	if keyPath == "" {
-		return nil, errors.New("SERVICE_ACCOUNT_KEY_PATH or GOOGLE_APPLICATION_CREDENTIALS must point to a service account JSON key")
+func initFirebase(ctx context.Context, config startupConfig) (*appState, error) {
+	projectID := config.projectID
+	serviceAccount := serviceAccountInfo{}
+	credentialMode := "application_default"
+	clientOptions := []option.ClientOption{}
+
+	if config.credentialsPath != "" {
+		var err error
+		serviceAccount, err = readServiceAccount(config.credentialsPath)
+		if err != nil {
+			return nil, err
+		}
+		projectID = firstNonEmpty(projectID, serviceAccount.ProjectID)
+		credentialMode = "service_account_file"
+		clientOptions = append(clientOptions, option.WithCredentialsFile(config.credentialsPath))
+	} else {
+		credentials, err := google.FindDefaultCredentials(ctx, cloudPlatformScope)
+		if err != nil {
+			return nil, fmt.Errorf("find Application Default Credentials: %w; run 'gcloud auth application-default login' or pass --credentials PATH", err)
+		}
+		projectID = firstNonEmpty(projectID, credentials.ProjectID)
+		clientOptions = append(clientOptions, option.WithCredentials(credentials))
+		if len(credentials.JSON) != 0 {
+			_ = json.Unmarshal(credentials.JSON, &serviceAccount)
+		}
 	}
 
-	serviceAccount, err := readServiceAccount(keyPath)
-	if err != nil {
-		return nil, err
-	}
-
-	projectID := firstNonEmpty(os.Getenv("FIREBASE_PROJECT_ID"), serviceAccount.ProjectID)
 	if projectID == "" {
-		return nil, errors.New("FIREBASE_PROJECT_ID is not set and project_id could not be read from the service account key")
+		return nil, errors.New("Firebase project could not be detected; pass --project ID or set FIREBASE_PROJECT_ID")
 	}
 
 	conf := &firebase.Config{ProjectID: projectID}
-	app, err := firebase.NewApp(ctx, conf, option.WithCredentialsFile(keyPath))
+	app, err := firebase.NewApp(ctx, conf, clientOptions...)
 	if err != nil {
 		return nil, fmt.Errorf("initialize Firebase Admin app: %w", err)
 	}
@@ -196,20 +228,22 @@ func initFirebase(ctx context.Context) (*appState, error) {
 		return nil, fmt.Errorf("initialize Firestore client: %w", err)
 	}
 
-	storageClient, err := gcs.NewClient(ctx, option.WithCredentialsFile(keyPath))
+	storageClient, err := gcs.NewClient(ctx, clientOptions...)
 	if err != nil {
 		return nil, fmt.Errorf("initialize Cloud Storage client: %w", err)
 	}
 
-	allowWrites := os.Getenv("FIREBASE_MCP_ALLOW_WRITES") == "1"
-	log.Printf("initialized Firebase Admin MCP project=%s allowWrites=%v", projectID, allowWrites)
+	log.Printf("initialized Firebase Admin MCP project=%s credentials=%s allowWrites=%v allowLocalWrites=%v", projectID, credentialMode, config.allowWrites, config.allowLocalWrites)
 	return &appState{
-		db:             db,
-		storage:        storageClient,
-		projectID:      projectID,
-		keyPath:        keyPath,
-		serviceAccount: serviceAccount,
-		allowWrites:    allowWrites,
+		db:               db,
+		storage:          storageClient,
+		projectID:        projectID,
+		keyPath:          config.credentialsPath,
+		credentialMode:   credentialMode,
+		serviceAccount:   serviceAccount,
+		allowWrites:      config.allowWrites,
+		allowLocalWrites: config.allowLocalWrites,
+		storageBucket:    config.storageBucket,
 	}, nil
 }
 
@@ -239,7 +273,7 @@ func firstNonEmpty(values ...string) string {
 
 func tools() []map[string]any {
 	return []map[string]any{
-		tool("firebase_get_status", "Show Firebase Admin MCP project, service account, and default Storage bucket status.", objectSchema(map[string]any{}, nil)),
+		tool("firebase_get_status", "Show Firebase Admin MCP project, credential mode, write policy, and default Storage bucket status.", objectSchema(map[string]any{}, nil)),
 		tool("firestore_get_document", "Read one Firestore document by document path.", objectSchema(map[string]any{
 			"path": stringProp("Document path, e.g. users/userId or users/userId/recordings/recordingId."),
 		}, []string{"path"})),
@@ -266,20 +300,20 @@ func tools() []map[string]any {
 		tool("firestore_list_subcollections", "List subcollections under a document.", objectSchema(map[string]any{
 			"path": stringProp("Document path."),
 		}, []string{"path"})),
-		tool("firestore_set_document", "Create or replace a document. Disabled unless FIREBASE_MCP_ALLOW_WRITES=1.", objectSchema(map[string]any{
+		tool("firestore_set_document", "Create or replace a document. Disabled unless --allow-writes is enabled.", objectSchema(map[string]any{
 			"path":  stringProp("Document path."),
 			"data":  map[string]any{"type": "object", "description": "Document data."},
 			"merge": map[string]any{"type": "boolean", "description": "Merge into existing document instead of replacing."},
 		}, []string{"path", "data"})),
-		tool("firestore_update_document", "Update specific fields on a document. Disabled unless FIREBASE_MCP_ALLOW_WRITES=1.", objectSchema(map[string]any{
+		tool("firestore_update_document", "Update specific fields on a document. Disabled unless --allow-writes is enabled.", objectSchema(map[string]any{
 			"path": stringProp("Document path."),
 			"data": map[string]any{"type": "object", "description": "Field/value map to update."},
 		}, []string{"path", "data"})),
-		tool("firestore_delete_document", "Delete a document. Disabled unless FIREBASE_MCP_ALLOW_WRITES=1.", objectSchema(map[string]any{
+		tool("firestore_delete_document", "Delete a document. Disabled unless --allow-writes is enabled.", objectSchema(map[string]any{
 			"path": stringProp("Document path."),
 		}, []string{"path"})),
 
-		tool("storage_resolve_default_bucket", "Find the default Firebase Storage bucket. Uses FIREBASE_STORAGE_BUCKET if set, otherwise tries PROJECT_ID.firebasestorage.app and PROJECT_ID.appspot.com.", objectSchema(map[string]any{}, nil)),
+		tool("storage_resolve_default_bucket", "Find the default Firebase Storage bucket. Uses configured --bucket first, then tries PROJECT_ID.firebasestorage.app and PROJECT_ID.appspot.com.", objectSchema(map[string]any{}, nil)),
 		tool("storage_list_buckets", "List Cloud Storage buckets in the Firebase/GCP project.", objectSchema(map[string]any{
 			"limit": numberProp("Maximum buckets to return. Defaults to 50, max 200."),
 		}, nil)),
@@ -302,7 +336,7 @@ func tools() []map[string]any {
 			"maxBytes": numberProp("Maximum bytes to read. Defaults to 262144, max 5242880."),
 			"encoding": enumProp("auto, text, or base64. Defaults to auto.", []string{"auto", "text", "base64"}),
 		}, []string{"object"})),
-		tool("storage_download_object", "Download a Storage object to a local file path on this machine.", objectSchema(map[string]any{
+		tool("storage_download_object", "Download a Storage object to a local file path. Disabled unless --allow-local-writes is enabled.", objectSchema(map[string]any{
 			"bucket":    stringProp("Optional bucket name. If omitted, uses the resolved default Firebase Storage bucket."),
 			"object":    stringProp("Object/file path inside the bucket."),
 			"localPath": stringProp("Absolute or workspace-relative local file path to write."),
@@ -312,23 +346,23 @@ func tools() []map[string]any {
 			"object":       stringProp("Object/file path inside the bucket."),
 			"expiresInSec": numberProp("Seconds until expiration. Defaults to 900, max 86400."),
 		}, []string{"object"})),
-		tool("storage_upload_text", "Upload text to a Storage object. Disabled unless FIREBASE_MCP_ALLOW_WRITES=1.", objectSchema(map[string]any{
+		tool("storage_upload_text", "Upload text to a Storage object. Disabled unless --allow-writes is enabled.", objectSchema(map[string]any{
 			"bucket":      stringProp("Optional bucket name. If omitted, uses the resolved default Firebase Storage bucket."),
 			"object":      stringProp("Object/file path inside the bucket."),
 			"text":        stringProp("Text content to upload."),
 			"contentType": stringProp("Optional content type. Defaults to text/plain; charset=utf-8."),
 		}, []string{"object", "text"})),
-		tool("storage_upload_file", "Upload a local file to a Storage object. Disabled unless FIREBASE_MCP_ALLOW_WRITES=1.", objectSchema(map[string]any{
+		tool("storage_upload_file", "Upload a local file to a Storage object. Disabled unless --allow-writes is enabled.", objectSchema(map[string]any{
 			"bucket":      stringProp("Optional bucket name. If omitted, uses the resolved default Firebase Storage bucket."),
 			"object":      stringProp("Object/file path inside the bucket."),
 			"localPath":   stringProp("Absolute or workspace-relative local file path to upload."),
 			"contentType": stringProp("Optional content type."),
 		}, []string{"object", "localPath"})),
-		tool("storage_delete_object", "Delete a Storage object. Disabled unless FIREBASE_MCP_ALLOW_WRITES=1.", objectSchema(map[string]any{
+		tool("storage_delete_object", "Delete a Storage object. Disabled unless --allow-writes is enabled.", objectSchema(map[string]any{
 			"bucket": stringProp("Optional bucket name. If omitted, uses the resolved default Firebase Storage bucket."),
 			"object": stringProp("Object/file path inside the bucket."),
 		}, []string{"object"})),
-		tool("storage_update_object_metadata", "Update custom metadata/content metadata on a Storage object. Disabled unless FIREBASE_MCP_ALLOW_WRITES=1.", objectSchema(map[string]any{
+		tool("storage_update_object_metadata", "Update custom metadata/content metadata on a Storage object. Disabled unless --allow-writes is enabled.", objectSchema(map[string]any{
 			"bucket":       stringProp("Optional bucket name. If omitted, uses the resolved default Firebase Storage bucket."),
 			"object":       stringProp("Object/file path inside the bucket."),
 			"contentType":  stringProp("Optional new content type."),
@@ -366,6 +400,9 @@ func callTool(ctx context.Context, name string, args json.RawMessage) (string, e
 	if err != nil {
 		return "", err
 	}
+	if err := toolPermissionError(name, st.allowWrites, st.allowLocalWrites); err != nil {
+		return "", err
+	}
 
 	switch name {
 	case "firebase_get_status":
@@ -399,27 +436,18 @@ func callTool(ctx context.Context, name string, args json.RawMessage) (string, e
 		}
 		return listSubcollections(ctx, st.db, a.Path)
 	case "firestore_set_document":
-		if !st.allowWrites {
-			return "", writesDisabled()
-		}
 		var a writeDocumentArgs
 		if err := parseArgs(args, &a); err != nil {
 			return "", err
 		}
 		return setDocument(ctx, st.db, a)
 	case "firestore_update_document":
-		if !st.allowWrites {
-			return "", writesDisabled()
-		}
 		var a writeDocumentArgs
 		if err := parseArgs(args, &a); err != nil {
 			return "", err
 		}
 		return updateDocument(ctx, st.db, a)
 	case "firestore_delete_document":
-		if !st.allowWrites {
-			return "", writesDisabled()
-		}
 		var a struct {
 			Path string `json:"path"`
 		}
@@ -480,36 +508,24 @@ func callTool(ctx context.Context, name string, args json.RawMessage) (string, e
 		}
 		return storageCreateSignedURL(ctx, st, a)
 	case "storage_upload_text":
-		if !st.allowWrites {
-			return "", writesDisabled()
-		}
 		var a storageUploadTextArgs
 		if err := parseArgs(args, &a); err != nil {
 			return "", err
 		}
 		return storageUploadText(ctx, st, a)
 	case "storage_upload_file":
-		if !st.allowWrites {
-			return "", writesDisabled()
-		}
 		var a storageUploadFileArgs
 		if err := parseArgs(args, &a); err != nil {
 			return "", err
 		}
 		return storageUploadFile(ctx, st, a)
 	case "storage_delete_object":
-		if !st.allowWrites {
-			return "", writesDisabled()
-		}
 		var a storageObjectArgs
 		if err := parseArgs(args, &a); err != nil {
 			return "", err
 		}
 		return storageDeleteObject(ctx, st, a)
 	case "storage_update_object_metadata":
-		if !st.allowWrites {
-			return "", writesDisabled()
-		}
 		var a storageUpdateMetadataArgs
 		if err := parseArgs(args, &a); err != nil {
 			return "", err
@@ -520,8 +536,36 @@ func callTool(ctx context.Context, name string, args json.RawMessage) (string, e
 	}
 }
 
+var firebaseMutationTools = map[string]struct{}{
+	"firestore_set_document":         {},
+	"firestore_update_document":      {},
+	"firestore_delete_document":      {},
+	"storage_upload_text":            {},
+	"storage_upload_file":            {},
+	"storage_delete_object":          {},
+	"storage_update_object_metadata": {},
+}
+
+var localMutationTools = map[string]struct{}{
+	"storage_download_object": {},
+}
+
+func toolPermissionError(name string, allowWrites bool, allowLocalWrites bool) error {
+	if _, mutatesFirebase := firebaseMutationTools[name]; mutatesFirebase && !allowWrites {
+		return writesDisabled()
+	}
+	if _, writesLocalFiles := localMutationTools[name]; writesLocalFiles && !allowLocalWrites {
+		return localWritesDisabled()
+	}
+	return nil
+}
+
 func writesDisabled() error {
-	return errors.New("writes are disabled; set FIREBASE_MCP_ALLOW_WRITES=1 to enable")
+	return errors.New("writes are disabled; add --allow-writes to the MCP server arguments to enable")
+}
+
+func localWritesDisabled() error {
+	return errors.New("local file writes are disabled; add --allow-local-writes to the MCP server arguments to enable downloads")
 }
 
 func parseArgs(args json.RawMessage, target any) error {
@@ -615,9 +659,13 @@ func firebaseStatus(ctx context.Context, st *appState) (string, error) {
 	bucket, err := resolveDefaultBucket(ctx, st)
 	status := map[string]any{
 		"projectId":           st.projectID,
+		"credentialMode":      st.credentialMode,
 		"serviceAccountEmail": st.serviceAccount.ClientEmail,
-		"serviceAccountPath":  st.keyPath,
 		"writesEnabled":       st.allowWrites,
+		"localWritesEnabled":  st.allowLocalWrites,
+	}
+	if st.keyPath != "" {
+		status["serviceAccountPath"] = st.keyPath
 	}
 	if err != nil {
 		status["defaultStorageBucketError"] = err.Error()
@@ -762,8 +810,8 @@ func runDocuments(ctx context.Context, iter *firestore.DocumentIterator) (string
 func resolveDefaultBucket(ctx context.Context, st *appState) (string, error) {
 	st.defaultBucketOnce.Do(func() {
 		candidates := []string{}
-		if envBucket := firstNonEmpty(os.Getenv("FIREBASE_STORAGE_BUCKET"), os.Getenv("GOOGLE_CLOUD_STORAGE_BUCKET"), os.Getenv("GCS_BUCKET")); envBucket != "" {
-			candidates = append(candidates, cleanBucket(envBucket))
+		if st.storageBucket != "" {
+			candidates = append(candidates, cleanBucket(st.storageBucket))
 		}
 		candidates = append(candidates, st.projectID+".firebasestorage.app", st.projectID+".appspot.com")
 
@@ -781,7 +829,7 @@ func resolveDefaultBucket(ctx context.Context, st *appState) (string, error) {
 				return
 			}
 		}
-		st.defaultBucketErr = fmt.Errorf("could not resolve default Storage bucket; tried %s; set FIREBASE_STORAGE_BUCKET explicitly", strings.Join(tried, ", "))
+		st.defaultBucketErr = fmt.Errorf("could not resolve default Storage bucket; tried %s; pass --bucket NAME explicitly", strings.Join(tried, ", "))
 	})
 	if st.defaultBucketErr != nil {
 		return "", st.defaultBucketErr
@@ -959,7 +1007,7 @@ func storageCreateSignedURL(ctx context.Context, st *appState, a storageSignedUR
 		return "", err
 	}
 	if st.serviceAccount.PrivateKey == "" || st.serviceAccount.ClientEmail == "" {
-		return "", errors.New("service account key is missing private_key or client_email; cannot create signed URL")
+		return "", errors.New("signed URLs require service-account credentials containing a private key; start the server with --credentials PATH")
 	}
 	expires := a.ExpiresInSec
 	if expires <= 0 {

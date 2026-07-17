@@ -1,15 +1,102 @@
-# Firebase Admin Direct MCP
+# Firebase Admin MCP
 
-Tiny stdio MCP server for Cursor that talks directly to Firebase through service-account credentials.
+A fast local Model Context Protocol (MCP) server for Firestore and Cloud Storage, written in Go.
 
-It does **not** use `firebase-tools mcp`, Google MCP gateway, Gemini in Firebase, or `mcp.googleapis.com/tools.call`.
+It talks directly to Firebase through the Firebase Admin SDK and Google Cloud client libraries. It does not require `firebase-tools mcp`, the Google MCP gateway, Gemini in Firebase, or `mcp.googleapis.com/tools.call`.
 
-## What it uses
+## Quick start
 
-- Firestore: Firebase Admin SDK / Google Firestore client
-- Storage: Cloud Storage for Firebase bucket through the Google Cloud Storage Go client
+### 1. Install
 
-Cloud Storage for Firebase is backed by Google Cloud Storage. Firebase's Admin Storage docs say Admin SDK bucket refs work with Google Cloud Storage client libraries for upload/download/object operations.
+While the repository is private, clone it with GitHub CLI and build with Go 1.25 or newer:
+
+```powershell
+gh repo clone inwake/firebase-admin-mcp
+Set-Location firebase-admin-mcp
+go build `
+  -o firebase-admin-mcp.exe `
+  .
+```
+
+After the repository is public, installation can be reduced to:
+
+```powershell
+go install github.com/inwake/firebase-admin-mcp@latest
+```
+
+### 2. Connect your MCP client
+
+Use an absolute executable path. For a local service-account file, this is the complete configuration:
+
+```json
+{
+  "mcpServers": {
+    "firebase-admin": {
+      "command": "C:\\path\\to\\firebase-admin-mcp.exe",
+      "args": [
+        "--credentials",
+        "C:\\path\\to\\service-account.json"
+      ]
+    }
+  }
+}
+```
+
+The project ID is read from the service-account file. The default Storage bucket is detected automatically. Firebase mutations and local file downloads are disabled by default.
+
+To enable mutations, add the explicit safety switch:
+
+```json
+"args": [
+  "--credentials",
+  "C:\\path\\to\\service-account.json",
+  "--allow-writes"
+]
+```
+
+## Configuration
+
+Run `firebase-admin-mcp --help` to see the startup options.
+
+| Option | Purpose | Default |
+|---|---|---|
+| `--credentials PATH` | Service-account JSON file | Application Default Credentials |
+| `--project ID` | Firebase/Google Cloud project | Detected from credentials |
+| `--bucket NAME` | Default Cloud Storage bucket | Probes `<project>.firebasestorage.app`, then `<project>.appspot.com` |
+| `--allow-writes` | Enables Firestore and Storage mutations | Off |
+| `--allow-local-writes` | Lets download tools create or replace local files | Off |
+
+Command-line options take precedence over environment fallbacks.
+
+### Application Default Credentials
+
+If Application Default Credentials (ADC) are already configured, omit `--credentials` entirely. For local development:
+
+```powershell
+gcloud auth application-default login
+```
+
+Some user ADC configurations do not identify the Firebase project. In that case, add:
+
+```json
+"args": ["--project", "your-project-id"]
+```
+
+On Google Cloud infrastructure with an attached service account, the server can normally run with no arguments.
+
+### Environment compatibility
+
+Environment variables remain supported for existing installations and automated deployments:
+
+| Variable | Equivalent |
+|---|---|
+| `SERVICE_ACCOUNT_KEY_PATH` | `--credentials` |
+| `FIREBASE_PROJECT_ID` | `--project` |
+| `FIREBASE_STORAGE_BUCKET` | `--bucket` |
+| `FIREBASE_MCP_ALLOW_WRITES=1` | `--allow-writes` |
+| `FIREBASE_MCP_ALLOW_LOCAL_WRITES=1` | `--allow-local-writes` |
+
+The standard Google variables `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_CLOUD_PROJECT`, and `GCLOUD_PROJECT` are honored through ADC/project discovery. `GOOGLE_CLOUD_STORAGE_BUCKET` and `GCS_BUCKET` remain accepted bucket fallbacks.
 
 ## Tools
 
@@ -17,20 +104,20 @@ General:
 
 - `firebase_get_status`
 
-Firestore read tools:
+Firestore reads:
 
 - `firestore_get_document`
 - `firestore_list_collection`
 - `firestore_query_collection`
 - `firestore_list_subcollections`
 
-Firestore write tools are disabled unless `FIREBASE_MCP_ALLOW_WRITES=1`:
+Firestore mutations (require `--allow-writes`):
 
 - `firestore_set_document`
 - `firestore_update_document`
 - `firestore_delete_document`
 
-Storage read tools:
+Storage reads:
 
 - `storage_resolve_default_bucket`
 - `storage_list_buckets`
@@ -38,79 +125,38 @@ Storage read tools:
 - `storage_list_objects`
 - `storage_get_object_metadata`
 - `storage_read_object`
-- `storage_download_object`
 - `storage_create_signed_url`
 
-Storage write tools are disabled unless `FIREBASE_MCP_ALLOW_WRITES=1`:
+Local file operations (require `--allow-local-writes`):
+
+- `storage_download_object`
+
+Storage mutations (require `--allow-writes`):
 
 - `storage_upload_text`
 - `storage_upload_file`
 - `storage_delete_object`
 - `storage_update_object_metadata`
 
-## Environment
+## Security notes
 
-Required:
+- Write and delete operations are disabled unless `--allow-writes` is explicitly present.
+- Downloading an object to the local filesystem is disabled unless `--allow-local-writes` is explicitly present.
+- Prefer ADC or workload identity over long-lived service-account keys where your environment supports it.
+- Never commit credential JSON files. The repository `.gitignore` excludes common service-account filenames.
+- Signed URLs require service-account credentials containing a private key. User credentials created by `gcloud auth application-default login` cannot sign URLs directly.
 
-- `SERVICE_ACCOUNT_KEY_PATH` or `GOOGLE_APPLICATION_CREDENTIALS`
+## Protocol smoke test
 
-Optional:
-
-- `FIREBASE_PROJECT_ID` — otherwise read from the service account JSON.
-- `FIREBASE_STORAGE_BUCKET` — recommended if the project has multiple buckets or default bucket auto-detection fails.
-- `FIREBASE_MCP_ALLOW_WRITES=1` — enables Firestore and Storage writes/deletes.
-
-Default bucket resolution:
-
-1. `FIREBASE_STORAGE_BUCKET`, `GOOGLE_CLOUD_STORAGE_BUCKET`, or `GCS_BUCKET`
-2. `PROJECT_ID.firebasestorage.app`
-3. `PROJECT_ID.appspot.com`
-
-## Build
+This verifies stdio initialization and the advertised tool catalog. It does not contact Firebase or validate credentials.
 
 ```powershell
-go mod tidy
-go build -o firebase-admin-mcp-go.exe .
-Test-Path .\firebase-admin-mcp-go.exe
+pwsh `
+  -NoProfile `
+  -File .\scripts\smoke-test.ps1
 ```
 
-## Cursor MCP config
-
-Use absolute paths for the built exe and the service account JSON.
-
-```json
-{
-  "mcpServers": {
-    "firebase-admin-direct": {
-      "command": "C:\\path\\to\\firebase-admin-direct-mcp\\firebase-admin-mcp-go.exe",
-      "args": [],
-      "env": {
-        "SERVICE_ACCOUNT_KEY_PATH": "C:\\path\\to\\service-account.json",
-        "FIREBASE_PROJECT_ID": "your-project-id",
-        "FIREBASE_STORAGE_BUCKET": "your-project-id.firebasestorage.app",
-        "FIREBASE_MCP_ALLOW_WRITES": "0"
-      }
-    }
-  }
-}
-```
-
-If the default bucket is old, use:
-
-```json
-"FIREBASE_STORAGE_BUCKET": "your-project-id.appspot.com"
-```
-
-## Smoke test
-
-```powershell
-@(
-  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}',
-  '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
-) | .\firebase-admin-mcp-go.exe
-```
-
-Then in Cursor try:
+To validate Firebase authentication and bucket access, ask your configured MCP client to call:
 
 - `firebase_get_status`
 - `storage_list_buckets`
