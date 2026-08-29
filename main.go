@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"cloud.google.com/go/firestore"
+	"cloud.google.com/go/firestore/apiv1/firestorepb"
 	gcs "cloud.google.com/go/storage"
 	firebase "firebase.google.com/go/v4"
 	"golang.org/x/oauth2/google"
@@ -26,7 +27,7 @@ import (
 )
 
 const serverName = "firebase-admin-mcp"
-const serverVersion = "0.3.0"
+const serverVersion = "0.4.0"
 const protocolVersion = "2024-11-05"
 const cloudPlatformScope = "https://www.googleapis.com/auth/cloud-platform"
 
@@ -297,6 +298,27 @@ func tools() []map[string]any {
 			"orderBy":   stringProp("Optional field name to order by."),
 			"direction": enumProp("asc or desc. Defaults to asc.", []string{"asc", "desc"}),
 		}, []string{"path"})),
+		tool("firestore_query_collection_group", "Query every Firestore collection with the same ID. Returns matching documents or an exact server-side count.", objectSchema(map[string]any{
+			"collectionId": stringProp("Collection ID only, e.g. minutes. Do not pass a slash-separated path."),
+			"filters": map[string]any{
+				"type": "array",
+				"items": objectSchema(map[string]any{
+					"field": stringProp("Field path."),
+					"op":    enumProp("Firestore operator.", []string{"==", "<", "<=", ">", ">=", "!=", "array-contains", "array-contains-any", "in", "not-in"}),
+					"value": map[string]any{"description": "JSON value to compare against."},
+				}, []string{"field", "op", "value"}),
+			},
+			"resultMode": enumProp("Return matching documents or an exact server-side count. Defaults to documents.", []string{"documents", "count"}),
+			"limit":      numberProp("Maximum documents to return in documents mode. Defaults to 20, max 200."),
+			"orderBy":    stringProp("Optional field name to order by in documents mode."),
+			"direction":  enumProp("asc or desc in documents mode. Defaults to asc.", []string{"asc", "desc"}),
+			"select": map[string]any{
+				"type":        "array",
+				"description": "Optional field paths to return in documents mode. Omit to return all fields.",
+				"items":       map[string]any{"type": "string"},
+				"maxItems":    50,
+			},
+		}, []string{"collectionId"})),
 		tool("firestore_list_subcollections", "List subcollections under a document.", objectSchema(map[string]any{
 			"path": stringProp("Document path."),
 		}, []string{"path"})),
@@ -427,6 +449,12 @@ func callTool(ctx context.Context, name string, args json.RawMessage) (string, e
 			return "", err
 		}
 		return queryCollection(ctx, st.db, a)
+	case "firestore_query_collection_group":
+		var a queryCollectionGroupArgs
+		if err := parseArgs(args, &a); err != nil {
+			return "", err
+		}
+		return queryCollectionGroup(ctx, st.db, a)
 	case "firestore_list_subcollections":
 		var a struct {
 			Path string `json:"path"`
@@ -596,6 +624,16 @@ type queryCollectionArgs struct {
 	Direction string        `json:"direction"`
 }
 
+type queryCollectionGroupArgs struct {
+	CollectionID string        `json:"collectionId"`
+	Filters      []queryFilter `json:"filters"`
+	ResultMode   string        `json:"resultMode"`
+	Limit        int           `json:"limit"`
+	OrderBy      string        `json:"orderBy"`
+	Direction    string        `json:"direction"`
+	Select       []string      `json:"select"`
+}
+
 type writeDocumentArgs struct {
 	Path  string         `json:"path"`
 	Data  map[string]any `json:"data"`
@@ -717,6 +755,74 @@ func queryCollection(ctx context.Context, db *firestore.Client, a queryCollectio
 	}
 	q = q.Limit(clampInt(a.Limit, 20, 200))
 	return runDocuments(ctx, q.Documents(ctx))
+}
+
+func queryCollectionGroup(ctx context.Context, db *firestore.Client, a queryCollectionGroupArgs) (string, error) {
+	collectionID := strings.TrimSpace(a.CollectionID)
+	if collectionID == "" {
+		return "", errors.New("collectionId is required")
+	}
+	if strings.ContainsAny(collectionID, "/\\") {
+		return "", errors.New("collectionId must be one collection ID, not a path")
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(a.ResultMode))
+	if mode == "" {
+		mode = "documents"
+	}
+	if mode != "documents" && mode != "count" {
+		return "", errors.New("resultMode must be documents or count")
+	}
+
+	q := db.CollectionGroup(collectionID).Query
+	for _, filter := range a.Filters {
+		if filter.Field == "" || filter.Op == "" {
+			return "", errors.New("filter field and op are required")
+		}
+		q = q.Where(filter.Field, filter.Op, filter.Value)
+	}
+	if mode == "count" {
+		if a.Limit != 0 || a.OrderBy != "" || a.Direction != "" || len(a.Select) != 0 {
+			return "", errors.New("limit, orderBy, direction, and select apply only when resultMode is documents")
+		}
+		count, err := countDocuments(ctx, q)
+		if err != nil {
+			return "", err
+		}
+		return pretty(map[string]any{"collectionId": collectionID, "count": count})
+	}
+	if len(a.Select) > 50 {
+		return "", errors.New("select accepts at most 50 field paths")
+	}
+	if len(a.Select) != 0 {
+		q = q.Select(a.Select...)
+	}
+	if a.OrderBy != "" {
+		q = q.OrderBy(a.OrderBy, direction(a.Direction))
+	}
+	q = q.Limit(clampInt(a.Limit, 20, 200))
+	return runDocuments(ctx, q.Documents(ctx))
+}
+
+func countDocuments(ctx context.Context, q firestore.Query) (int64, error) {
+	const countAlias = "count"
+	result, err := q.NewAggregationQuery().WithCount(countAlias).Get(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return countFromAggregationResult(result, countAlias)
+}
+
+func countFromAggregationResult(result firestore.AggregationResult, alias string) (int64, error) {
+	value, ok := result[alias].(*firestorepb.Value)
+	if !ok {
+		return 0, errors.New("Firestore count response did not contain an integer count")
+	}
+	integer, ok := value.ValueType.(*firestorepb.Value_IntegerValue)
+	if !ok {
+		return 0, errors.New("Firestore count response did not contain an integer count")
+	}
+	return integer.IntegerValue, nil
 }
 
 func listSubcollections(ctx context.Context, db *firestore.Client, path string) (string, error) {

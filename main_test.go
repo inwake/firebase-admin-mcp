@@ -1,6 +1,13 @@
 package main
 
-import "testing"
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"cloud.google.com/go/firestore"
+	"cloud.google.com/go/firestore/apiv1/firestorepb"
+)
 
 func TestParseStartupConfigUsesCommandLineFlags(t *testing.T) {
 	environment := map[string]string{
@@ -106,5 +113,72 @@ func TestToolPermissionErrorEnforcesIndependentWritePolicies(t *testing.T) {
 				t.Fatalf("permission error = %v, want error %v", err, test.wantError)
 			}
 		})
+	}
+}
+
+func TestToolsIncludesCollectionGroupQuery(t *testing.T) {
+	for _, candidate := range tools() {
+		if candidate["name"] == "firestore_query_collection_group" {
+			return
+		}
+	}
+	t.Fatal("firestore_query_collection_group was not registered")
+}
+
+func TestCollectionGroupQuerySchemaRequiresCollectionID(t *testing.T) {
+	var candidate map[string]any
+	for _, tool := range tools() {
+		if tool["name"] == "firestore_query_collection_group" {
+			candidate = tool
+			break
+		}
+	}
+	if candidate == nil {
+		t.Fatal("firestore_query_collection_group was not registered")
+	}
+	schema := candidate["inputSchema"].(map[string]any)
+	required := schema["required"].([]string)
+	if len(required) != 1 || required[0] != "collectionId" {
+		t.Fatalf("required = %v, want [collectionId]", required)
+	}
+}
+
+func TestQueryCollectionGroupRejectsCollectionPath(t *testing.T) {
+	db := &firestore.Client{}
+	_, err := queryCollectionGroup(context.Background(), db, queryCollectionGroupArgs{CollectionID: "users/id/minutes"})
+	if err == nil || !strings.Contains(err.Error(), "not a path") {
+		t.Fatalf("error = %v, want collection path validation error", err)
+	}
+}
+
+func TestQueryCollectionGroupRejectsDocumentOptionsInCountMode(t *testing.T) {
+	db := &firestore.Client{}
+	_, err := queryCollectionGroup(context.Background(), db, queryCollectionGroupArgs{
+		CollectionID: "minutes",
+		ResultMode:   "count",
+		Limit:        20,
+	})
+	if err == nil || !strings.Contains(err.Error(), "apply only") {
+		t.Fatalf("error = %v, want count mode option validation error", err)
+	}
+}
+
+func TestCountFromAggregationResult(t *testing.T) {
+	result := firestore.AggregationResult{
+		"count": &firestorepb.Value{ValueType: &firestorepb.Value_IntegerValue{IntegerValue: 42}},
+	}
+	count, err := countFromAggregationResult(result, "count")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 42 {
+		t.Fatalf("count = %d, want 42", count)
+	}
+}
+
+func TestCountFromAggregationResultRejectsMissingCount(t *testing.T) {
+	_, err := countFromAggregationResult(firestore.AggregationResult{}, "count")
+	if err == nil {
+		t.Fatal("expected missing count error")
 	}
 }

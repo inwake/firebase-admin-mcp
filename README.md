@@ -8,7 +8,7 @@ It talks directly to Firebase through the Firebase Admin SDK and Google Cloud cl
 
 ### 1. Install
 
-While the repository is private, clone it with GitHub CLI and build with Go 1.25 or newer:
+Clone the repository and build with Go 1.25 or newer:
 
 ```powershell
 gh repo clone inwake/firebase-admin-mcp
@@ -18,7 +18,7 @@ go build `
   .
 ```
 
-After the repository is public, installation can be reduced to:
+Or install it directly with Go:
 
 ```powershell
 go install github.com/inwake/firebase-admin-mcp@latest
@@ -109,7 +109,15 @@ Firestore reads:
 - `firestore_get_document`
 - `firestore_list_collection`
 - `firestore_query_collection`
+- `firestore_query_collection_group`
 - `firestore_list_subcollections`
+
+`firestore_query_collection_group` queries every collection with the same ID,
+regardless of its parent document. Use `resultMode: "count"` for an exact
+server-side count of all documents matching the supplied filters. Firestore
+does not support SQL-style grouping, so count each desired field value with a
+filtered call. For example, query collection ID `minutes` with
+`minuteType == "audioRecording"`, then repeat for the other minute types.
 
 Firestore mutations (require `--allow-writes`):
 
